@@ -44,8 +44,21 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    q = canon(question)
+    labels = sorted(((n, canon(d.get("label", ""))) for n, d in g.nodes(data=True)
+                     if d.get("type") not in ("Page", "Section", "Object")), key=lambda x: -len(x[1]))
+    found = []
+    for n, label in labels:
+        if (label and (" " in label or len(label) >= 4) and
+                re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", q)):
+            found.append(n)
+    for hit in get_retriever().search(question, k_pages * 4):
+        n = "page:" + hit["slug"]
+        if n in g and n not in found:
+            found.append(n)
+        if sum(x.startswith("page:") for x in found) >= k_pages:
+            break
+    return list(dict.fromkeys(found))
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +68,25 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    start = [n for n in start if n in g]
+    visited = set(start)
+    queue = deque((n, 0) for n in start)
+    edges, edge_ids = [], set()
+    while queue:
+        node, distance = queue.popleft()
+        if distance >= hops or (node not in start and g.degree(node) > HUB_DEGREE):
+            continue
+        for u, v, key, data in list(g.out_edges(node, keys=True, data=True)) + list(g.in_edges(node, keys=True, data=True)):
+            if data.get("relation") in SKIP_RELATIONS:
+                continue
+            if (u, v, key) not in edge_ids:
+                edge_ids.add((u, v, key))
+                edges.append((u, v, data))
+            other = v if u == node else u
+            if other not in visited:
+                visited.add(other)
+                queue.append((other, distance + 1))
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +107,38 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    tokens = set(tokenize(question))
+    useful = [(u, v, d) for u, v, d in edges if d.get("layer") == "llm" or
+              d.get("relation") in ("RELATED", "LINKS_TO", "MENTIONS")]
+    useful.sort(key=lambda e: -_edge_score(e[2], tokens, g, e[0], e[1]))
+    lines = []
+    citations = []
+    for u, v, d in useful[:MAX_FACTS]:
+        source = d.get("source", "")
+        if source in ("derived", "api", "similar"):
+            source = u[5:] if u.startswith("page:") else v[5:] if v.startswith("page:") else ""
+        if source:
+            citations.append(source)
+        lines.append(f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}   "
+                     f"[{source}] {json_quote(d.get('evidence', ''))}")
+    page_nodes = [n[5:] for n in nodes if n.startswith("page:")]
+    counts = {slug: citations.count(slug) for slug in page_nodes}
+    hits = get_retriever().search(question, max(30, len(get_retriever().chunks)))
+    chunks = {}
+    for hit in hits:
+        if hit["slug"] in counts and hit["slug"] not in chunks:
+            chunks[hit["slug"]] = hit
+    rank_by_slug = {}
+    for i, hit in enumerate(hits):
+        rank_by_slug.setdefault(hit["slug"], i)
+    ranked = sorted(page_nodes, key=lambda s: (rank_by_slug.get(s, len(hits)), -counts[s]))
+    chosen = [slug for slug in ranked if slug in chunks][:MAX_PAGES]
+    passages = [f"[{slug}] {chunks[slug]['text']}" for slug in chosen]
+    return "\n".join(lines) + "\n\n" + "\n\n".join(passages), chosen
+
+
+def json_quote(value: str) -> str:
+    return f'"{value}"' if value else ""
 
 
 # --------------------------------------------------------------------------- answer

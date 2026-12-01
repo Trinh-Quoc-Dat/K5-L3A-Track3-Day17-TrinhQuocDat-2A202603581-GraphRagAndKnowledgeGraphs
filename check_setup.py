@@ -68,6 +68,8 @@ def main() -> None:
         tot &= kiem(f"LLM_PROVIDER={prov}", False, f"chọn một trong {sorted(PROVIDER_NEEDS)}")
     else:
         keys, mods = PROVIDER_NEEDS[prov]
+        if prov == "openai" and "api.groq.com" in (os.getenv("OPENAI_BASE_URL") or ""):
+            keys = ["GROQ_API_KEY"]
         kiem(f"LLM_PROVIDER={prov} · strong={config.MODEL_STRONG} · fast={config.MODEL_FAST}", True)
         for k in keys:
             tot &= kiem(f"biến {k} đã đặt (không in giá trị)", bool(os.getenv(k)), f"điền {k} trong .env")

@@ -171,11 +171,28 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     from openai import OpenAI
 
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    base_url = os.getenv("OPENAI_BASE_URL") or None
+    groq = bool(base_url and "api.groq.com" in base_url)
+    client = OpenAI(base_url=base_url, api_key=(os.getenv("GROQ_API_KEY") or "") if groq else None)
+    options = {}
+    # Gemini thinking consumes the completion budget. Keep short JSON verdicts from being
+    # truncated while using the same model and prompt across benchmark systems.
+    if "generativelanguage.googleapis.com" in str(client.base_url):
+        if model.startswith("gemini-3-"):
+            options["reasoning_effort"] = "minimal"
+        elif model.startswith("gemini-2.5-flash-lite"):
+            options["reasoning_effort"] = "none"
+    if groq and model.startswith("openai/gpt-oss-"):
+        options["reasoning_effort"] = "low"
+        max_tokens = max(max_tokens, 1024)
+    # Nemotron's reasoning tokens share the completion budget with visible text.
+    if base_url and "openrouter.ai" in base_url and model.startswith("nvidia/nemotron-3-ultra-"):
+        max_tokens = max(max_tokens, 2048)
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
         model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        **options)
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
@@ -235,7 +252,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
-    if use_cache and provider != "stub" and key in cache:
+    if use_cache and provider != "stub" and key in cache and cache[key]["text"].strip():
         row = cache[key]
         u.calls += 1
         u.cached_calls += 1
@@ -253,9 +270,20 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            # Bad model ids, credentials and unsupported request shapes will not recover
+            # with a delay; retry only transient failures such as 429/5xx/timeouts.
+            status = getattr(exc, "status_code", None)
+            # OpenRouter's daily free quota cannot recover after a short retry.
+            daily_quota = status == 429 and "free-models-per-day" in str(exc).lower()
+            if attempt == 3 or provider == "stub" or daily_quota or status in (400, 401, 403, 404):
                 raise
             wait = 2 ** attempt * 3
+            if status == 429:
+                header = getattr(getattr(exc, "response", None), "headers", {}).get("retry-after")
+                try:
+                    wait = min(60.0, max(1.0, float(header)))
+                except (TypeError, ValueError):
+                    pass
             print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
             time.sleep(wait)
     sec = time.time() - t0

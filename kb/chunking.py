@@ -45,8 +45,62 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    out, path, body = [], [], []
+    in_code = False
+
+    def flush():
+        content = "\n".join(body).strip()
+        if not content:
+            return
+        breadcrumb = " > ".join([page["title"]] + [name for _, name in path])
+        pieces = []
+        current = ""
+        blocks, block = [], []
+        fenced = False
+        for line in content.splitlines():
+            if not fenced and not line.strip() and block:
+                blocks.append("\n".join(block))
+                block = []
+            elif line.strip() or fenced:
+                block.append(line)
+            if _FENCE.match(line.strip()):
+                fenced = not fenced
+        if block:
+            blocks.append("\n".join(block))
+        for para in blocks:
+            if current and len(current) + len(para) + 2 > max_chars:
+                pieces.append(current)
+                current = ""
+            if len(para) > max_chars and not para.startswith("```"):
+                while len(para) > max_chars:
+                    if current:
+                        pieces.append(current)
+                        current = ""
+                    pieces.append(para[:max_chars])
+                    para = para[max_chars:]
+            current = (current + "\n\n" + para).strip() if current else para
+        if current:
+            pieces.append(current)
+        for piece in pieces:
+            out.append(_chunk(page, len(out), breadcrumb, breadcrumb + "\n\n" + piece))
+
+    for line in page["markdown"].splitlines():
+        match = _HEADING.match(line) if not in_code else None
+        if match:
+            flush()
+            body = []
+            level, name = len(match[1]), match[2].strip()
+            if level == 1:
+                path = []
+            else:
+                path = [(n, t) for n, t in path if n < level]
+                path.append((level, name))
+        else:
+            body.append(line)
+        if _FENCE.match(line.strip()):
+            in_code = not in_code
+    flush()
+    return out
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

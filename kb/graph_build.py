@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import threading
 from collections import Counter, defaultdict
 
 import networkx as nx
@@ -38,6 +40,8 @@ RELATIONS = {
     "PART_OF": "X is a sub-feature or component of Y",
 }
 TRIPLE_FILE = config.OUT / "triples.jsonl"
+AUDIT_FILE = config.OUT / "triple_audit.jsonl"
+_audit_lock = threading.Lock()
 
 EXTRACT_SYSTEM = f"""You extract a knowledge graph from one page of the Graph Nexus JavaScript SDK docs.
 Allowed entity types: {", ".join(ENTITY_TYPES)}.
@@ -82,8 +86,29 @@ def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
     Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
     Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
     """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    known = {p["slug"] for p in pages}
+    memberships = set()
+    for p in pages:
+        slug = p["slug"]
+        node, section = f"page:{slug}", f"section:{p['section']}"
+        g.add_node(node, type="Page", label=p["title"], title=p["title"], section=p["section"])
+        g.add_node(section, type="Section", label=p["section"])
+        g.add_edge(node, section, relation="IN_SECTION", layer="deterministic", source=slug)
+        if p.get("next") in known:
+            g.add_edge(node, f"page:{p['next']}", relation="NEXT", layer="deterministic", source=slug)
+        for link in p["links"]:
+            if link in known:
+                g.add_edge(node, f"page:{link}", relation="LINKS_TO", layer="deterministic", source=slug)
+        for symbol in p["symbols"]:
+            sym = f"sym:{symbol}"
+            g.add_node(sym, type="Symbol", label=symbol)
+            g.add_edge(node, sym, relation="MENTIONS", layer="deterministic", source=slug)
+            if "." in symbol:
+                obj = symbol.split(".", 1)[0]
+                g.add_node(f"obj:{obj}", type="Object", label=obj)
+                if sym not in memberships:
+                    g.add_edge(sym, f"obj:{obj}", relation="MEMBER_OF", layer="deterministic", source="api")
+                    memberships.add(sym)
 
 
 # ------------------------------------------------------------------ (b) layer
@@ -91,8 +116,42 @@ def extract_triples(page: dict) -> list[dict]:
     """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
     relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
     "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    prompt = f"Page: {page['title']} [{page['slug']}]\n\n{page['markdown'][:12000]}"
+    data = llm.parse_json(llm.chat(prompt, system=EXTRACT_SYSTEM, tier="strong", max_tokens=1800), default=[])
+    if not isinstance(data, list):
+        return []
+    valid = []
+    rejected_ontology = rejected_evidence = 0
+    for row in data[:12]:
+        if not isinstance(row, dict):
+            rejected_ontology += 1
+            continue
+        head, tail = row.get("head"), row.get("tail")
+        evidence = row.get("evidence")
+        if (not isinstance(head, str) or not head.strip() or
+                not isinstance(tail, str) or not tail.strip() or
+                row.get("relation") not in RELATIONS):
+            rejected_ontology += 1
+            continue
+        if not isinstance(evidence, str) or not evidence_ok(evidence, page["markdown"]):
+            rejected_evidence += 1
+            continue
+        valid.append({"head": head.strip(), "head_type": row.get("head_type") if row.get("head_type") in ENTITY_TYPES else "Feature",
+                      "relation": row["relation"], "tail": tail.strip(),
+                      "tail_type": row.get("tail_type") if row.get("tail_type") in ENTITY_TYPES else "Feature",
+                      "evidence": evidence, "source": page["slug"]})
+    if os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower() != "stub":
+        usage = llm.usage()
+        with _audit_lock:
+            with AUDIT_FILE.open("a", encoding="utf-8") as audit:
+                audit.write(json.dumps({"source": page["slug"], "proposed": min(len(data), 12),
+                                        "accepted": len(valid), "rejected_ontology": rejected_ontology,
+                                        "rejected_evidence": rejected_evidence,
+                                        "calls": usage.calls, "input_tokens": usage.input_tokens,
+                                        "output_tokens": usage.output_tokens,
+                                        "llm_seconds": round(usage.seconds, 2),
+                                        "cost_usd": usage.cost_usd()}) + "\n")
+    return valid
 
 
 def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
@@ -102,7 +161,10 @@ def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
             row = json.loads(line)
             cached.setdefault(row["source"], []).append(row)
         done = set(json.loads((config.OUT / "triples_done.json").read_text())) \
-            if (config.OUT / "triples_done.json").exists() else set(cached)
+            if (config.OUT / "triples_done.json").exists() else set()
+        # Rows appended before an interruption are already complete and must not be
+        # appended again, even when the done marker was last updated earlier.
+        done.update(cached)
     else:
         done = set()
     todo = [p for p in pages if p["slug"] not in done]
@@ -114,7 +176,8 @@ def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
                 done.add(page["slug"])
                 for t in triples:
                     f.write(json.dumps(t, ensure_ascii=False) + "\n")
-        (config.OUT / "triples_done.json").write_text(json.dumps(sorted(done)))
+                f.flush()
+                (config.OUT / "triples_done.json").write_text(json.dumps(sorted(done)))
     symbols = {canon(d["label"]): n for n, d in g.nodes(data=True) if d.get("type") == "Symbol"}
     triples = [t for p in pages for t in cached.get(p["slug"], [])]
     for t in triples:
@@ -138,8 +201,27 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
         neighbours; attribute weight = number shared.
     Use layer="derived".
     """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    concepts = defaultdict(set)
+    mentioned = set()
+    for u, v, d in list(g.edges(data=True)):
+        if d.get("relation") == "MENTIONS" and u.startswith("page:"):
+            concepts[u].add(v)
+        if d.get("layer") == "llm":
+            page = f"page:{d['source']}"
+            if page not in g:
+                continue
+            for entity in (u, v):
+                concepts[page].add(entity)
+                if (entity, page) not in mentioned:
+                    g.add_edge(entity, page, relation="MENTIONED_IN", layer="derived", source="derived")
+                    mentioned.add((entity, page))
+    names = sorted(n for n, d in g.nodes(data=True) if d.get("type") == "Page")
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            weight = len(concepts[a] & concepts[b])
+            if weight >= min_shared:
+                for u, v in ((a, b), (b, a)):
+                    g.add_edge(u, v, relation="RELATED", layer="derived", weight=weight, source="derived")
 
 
 # --------------------------------------------------------- stretch: similar layer
@@ -153,8 +235,26 @@ def similar_layer(g: nx.MultiDiGraph, min_jaccard: float = 0.5, min_pages: int =
     Returns the number of similar pairs (each pair adds two edges).
     Only runs with `python -m kb.graph_build --similar`, so the default graph stays unchanged.
     """
-    # Part 5 — TODO: (stretch) Jaccard of the page sets of same-type concepts
-    raise NotImplementedError("TODO(Part 5): (stretch) Jaccard of the page sets of same-type concepts")
+    pages = defaultdict(set)
+    for u, v, d in g.edges(data=True):
+        if d.get("relation") == "MENTIONS" and v.startswith("sym:"):
+            pages[v].add(u)
+        elif d.get("relation") == "MENTIONED_IN":
+            pages[u].add(v)
+    by_type = defaultdict(list)
+    for n, ps in pages.items():
+        if len(ps) >= min_pages:
+            by_type[g.nodes[n].get("type")].append(n)
+    count = 0
+    for group in by_type.values():
+        for i, a in enumerate(sorted(group)):
+            for b in sorted(group)[i + 1:]:
+                jac = len(pages[a] & pages[b]) / len(pages[a] | pages[b])
+                if jac >= min_jaccard:
+                    for u, v in ((a, b), (b, a)):
+                        g.add_edge(u, v, relation="SIMILAR_TO", layer="similar", weight=round(jac, 2), source="similar")
+                    count += 1
+    return count
 
 
 # ------------------------------------------------------------------- build
@@ -177,8 +277,19 @@ def build(use_llm: bool = True, limit: int | None = None,
              "calls": u.calls, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
              "llm_seconds": round(u.seconds, 1), "cost_usd": round(u.cost_usd(), 4)}
     if use_llm and not limit:
+        complete_audit = False
+        if AUDIT_FILE.exists():
+            slugs = {p["slug"] for p in pages}
+            audits = {row["source"]: row for row in map(json.loads, AUDIT_FILE.read_text(encoding="utf-8").splitlines())
+                      if row.get("source") in slugs and "calls" in row}
+            if len(audits) == len(pages):
+                complete_audit = True
+                for field in ("calls", "input_tokens", "output_tokens"):
+                    stats[field] = sum(row[field] for row in audits.values())
+                stats["llm_seconds"] = round(sum(row["llm_seconds"] for row in audits.values()), 1)
+                stats["cost_usd"] = round(sum(row["cost_usd"] for row in audits.values()), 4)
         from .compile_wiki import _save_index_cost
-        if not u.calls:                     # every triple came from out/triples.jsonl: keep the cost that
+        if not u.calls and not complete_audit:  # use prior cost only without per-page audit
             prev = _load_index_costs().get("graph", {})          # was paid when they were extracted
             stats.update({k: prev[k] for k in ("calls", "input_tokens", "output_tokens", "llm_seconds", "cost_usd")
                           if k in prev})

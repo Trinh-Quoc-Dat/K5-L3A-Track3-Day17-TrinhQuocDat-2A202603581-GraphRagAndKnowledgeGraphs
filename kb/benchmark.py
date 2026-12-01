@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from collections import defaultdict
 
@@ -43,8 +44,7 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    return len(set(pages) & set(gold)) / len(set(gold)) if gold else None
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +64,20 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q["type"] == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "Correctly abstained from an undocumented answer."}
+    prompt = (f"Question: {q['question']}\nReference answer: {q.get('expected', '')}\n"
+              f"Candidate answer: {answer}\n\nGrade the candidate as JSON.")
+    parsed = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=1024), default={})
+    parsed = parsed if isinstance(parsed, dict) else {}
+    try:
+        score = float(parsed.get("score", 0))
+        if not 0 <= score <= 1:
+            score = 0
+    except (TypeError, ValueError):
+        score = 0
+    return {"score": min((0.0, 0.5, 1.0), key=lambda x: abs(x - score)),
+            "reason": str(parsed.get("reason") or "No valid judge reason.")}
 
 
 # --------------------------------------------------------------------------- run
@@ -77,12 +89,19 @@ def run_one(system: str, fn, q: dict) -> dict:
         out = fn(q["question"])
         error = None
     except Exception as e:                                   # a broken system must not kill the run
+        if getattr(e, "status_code", None) == 429 and "free-models-per-day" in str(e).lower():
+            raise  # Stop at the daily quota without replacing a saved result with an error.
         out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"
     latency = time.perf_counter() - t0
     u = llm.reset_usage()
     verdict = judge(q, out["answer"]) if not error else {"score": 0.0, "reason": error}
     llm.reset_usage()
+    base_url = os.getenv("OPENAI_BASE_URL", "")
+    provider = ("openrouter" if "openrouter.ai" in base_url else
+                "groq" if "api.groq.com" in base_url else config.LLM_PROVIDER)
     return {"id": q["id"], "type": q["type"], "system": system, "answer": out["answer"],
+            "provider": provider, "model_strong": config.MODEL_STRONG,
+            "model_fast": config.MODEL_FAST,
             "pages": out.get("pages", []), "recall": page_recall(out.get("pages", []), q["gold_pages"]),
             "score": verdict["score"], "reason": verdict["reason"], "error": error,
             "latency_s": round(latency, 2), "llm_seconds": round(u.seconds, 2), "calls": u.calls,
@@ -95,16 +114,27 @@ def run_one(system: str, fn, q: dict) -> dict:
             "context_tokens": out.get("context_tokens")}
 
 
-def run(systems: list[str], ids: list[str] | None = None) -> None:
+def run(systems: list[str], ids: list[str] | None = None, repair_openrouter: bool = False) -> None:
     table = _systems()
     unknown = set(systems) - set(table)
     if unknown:
         raise SystemExit(f"unknown systems: {sorted(unknown)}; choose from {sorted(table)}")
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
+    latest = {}
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
-    jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
+        # A failed API request is not a completed benchmark observation. Retry it on
+        # the next invocation (e.g. after the free-tier quota resets).
+        latest = {(r["system"], r["id"]): r for r in map(json.loads, RESULTS.read_text().splitlines())}
+        done = {key for key, row in latest.items() if not row.get("error")}
+    if repair_openrouter:
+        repair = {key for key, row in latest.items()
+                  if row.get("provider") == "openrouter" and
+                  row.get("model_strong") == config.MODEL_STRONG and
+                  (not row.get("answer", "").strip() or row.get("reason") == "No valid judge reason.")}
+        jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) in repair]
+    else:
+        jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
     with RESULTS.open("a") as f:
         for i, row in enumerate(llm.imap(lambda job: run_one(job[0], table[job[0]], job[1]), jobs), 1):
@@ -155,9 +185,16 @@ def report() -> str:
         by_sys[r["system"]].append(r)
     order = [s for s in ["closed_book", "flat", "agentic", "wiki", "graph", "hybrid"] if s in by_sys]
     types = sorted({r["type"] for r in latest.values()})
+    configurations = sorted({(r.get("provider", "unknown"), r.get("model_strong", "unknown"),
+                              r.get("model_fast", "unknown")) for r in latest.values()})
     lines = ["# Benchmark results", "",
-             f"{len({r['id'] for r in latest.values()})} questions · generator = MODEL_STRONG "
-             f"(`{config.MODEL_STRONG}`) · judge = same model, judge cost excluded", "",
+             f"{len({r['id'] for r in latest.values()})} questions · judge cost excluded", "",
+             "## Model configurations used", ""]
+    lines += [f"- {provider}: strong `{strong}`, fast `{fast}`" for provider, strong, fast in configurations]
+    if len(configurations) > 1:
+        lines += ["", "**Mixed providers/models:** scores and latency may reflect model differences "
+                  "as well as retrieval differences. Compare systems with this limitation in mind."]
+    lines += ["",
              _price_line(latest.values()), "",
              "| system | accuracy | gold-page recall | latency (s) | LLM calls | tokens in / out | cost / q (USD) | errors |",
              "|---|---|---|---|---|---|---|---|"]
@@ -198,7 +235,9 @@ if __name__ == "__main__":
     ap.add_argument("--systems", default="closed_book,flat,agentic,wiki,graph,hybrid")
     ap.add_argument("--ids", help="comma-separated question ids, e.g. q01,q11")
     ap.add_argument("--report", action="store_true", help="only rebuild the report")
+    ap.add_argument("--repair-openrouter", action="store_true",
+                    help="rerun OpenRouter rows with empty answers or invalid judge JSON")
     args = ap.parse_args()
     if not args.report:
-        run(args.systems.split(","), args.ids.split(",") if args.ids else None)
+        run(args.systems.split(","), args.ids.split(",") if args.ids else None, args.repair_openrouter)
     print(report())

@@ -86,8 +86,18 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    prompt = (f"Allowed topics: {json.dumps(TOPICS, ensure_ascii=False)}\n"
+              f"Title: {page['title']}\nSlug: {page['slug']}\nSection: {page['section']}\n"
+              f"Markdown:\n{page['markdown'][:6000]}")
+    data = llm.parse_json(llm.chat(prompt, system=NOTES_SYSTEM, tier="fast"), default={})
+    data = data if isinstance(data, dict) else {}
+    topics = data.get("topics", [])
+    topics = [t for t in topics if isinstance(t, str) and t in TOPICS] if isinstance(topics, list) else []
+    facts = data.get("facts", [])
+    facts = [f.strip() for f in facts if isinstance(f, str) and f.strip()] if isinstance(facts, list) else []
+    return {"summary": str(data.get("summary") or page["title"]),
+            "topics": topics or (["examples"] if page["section"] == "examples" else ["getting-started"]),
+            "facts": facts[:10]}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
@@ -115,8 +125,18 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    fingerprints = {p["slug"]: shingles(p["markdown"]) for p in pages}
+    duplicate = {}
+    for i, a in enumerate(sorted(pages, key=lambda p: p["slug"])):
+        if a["slug"] in duplicate:
+            continue
+        for b in sorted(pages, key=lambda p: p["slug"])[i + 1:]:
+            if b["section"] == a["section"] or b["slug"] in duplicate:
+                continue
+            x, y = fingerprints[a["slug"]], fingerprints[b["slug"]]
+            if x and y and len(x & y) / len(x | y) >= threshold:
+                duplicate[b["slug"]] = a["slug"]
+    return duplicate
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,8 +147,30 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    def lines(facts):
+        return "\n".join(f"[{slug}] {fact}" for slug, fact in facts) or "(none)"
+
+    prompt = (f"Topic: {topic} — {TOPICS[topic]}\n\nMember facts:\n{lines(member_facts)}\n\n"
+              f"Related facts from other pages:\n{lines(related_facts)}\n\n"
+              "Near-duplicate pages (duplicate -> canonical):\n"
+              + ("\n".join(f"{a} -> {b}" for a, b in duplicates) or "(none)"))
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=1600).strip()
+
+
+def normalize_citations(article: str, source_slugs: list[str], valid_slugs: set[str]) -> str:
+    """Repair typographic hyphens in generated [slug] citations; keep a source list
+    when the compiler omitted citations entirely. Never invent a source slug."""
+    def repair(match: re.Match) -> str:
+        slug = match.group(1)
+        normalized = re.sub(r"[‐‑‒–—−]", "-", slug)
+        return f"[{normalized}]" if normalized in valid_slugs else match.group(0)
+
+    article = re.sub(r"\[([^\]\n]+)\]", repair, article)
+    if not any(f"[{slug}]" in article for slug in valid_slugs):
+        sources = list(dict.fromkeys(s for s in source_slugs if s in valid_slugs))
+        if sources:
+            article += "\n\n## Sources\n" + "\n".join(f"- [{slug}]" for slug in sources)
+    return article
 
 
 def build(limit: int | None = None) -> dict:
@@ -160,7 +202,9 @@ def build(limit: int | None = None) -> dict:
     for old in config.WIKI_DIR.glob("*.md"):
         old.unlink()
     lint = []
-    for (topic, *_), text in zip(jobs, articles):
+    valid_slugs = {p["slug"] for p in pages}
+    for (topic, members, related, _), text in zip(jobs, articles):
+        text = normalize_citations(text, [s for s, _ in members + related], valid_slugs)
         (config.WIKI_DIR / f"{topic}.md").write_text(text + "\n", encoding="utf-8")
         lint += [f"- **{topic}**: {line.lstrip('- ').strip()}" for line in text.splitlines()
                  if "CONFLICT" in line.upper() and line.lstrip().startswith("-")]
